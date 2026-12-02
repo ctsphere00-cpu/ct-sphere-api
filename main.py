@@ -1,9 +1,13 @@
 import os
 import json
 import uuid
+import hashlib
+import hmac
+from datetime import datetime, timedelta, timezone
+import jwt
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google import genai
@@ -20,23 +24,127 @@ app.add_middleware(
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+JWT_SECRET = os.getenv("JWT_SECRET", "ct-sphere-psgcas-2026-secure-jwt-key")
+JWT_ALGORITHM = "HS256"
 
 def get_db():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
 
+# --- Password Hashing & JWT Helpers ---
+def hash_password(password: str) -> str:
+    salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
+    return f"{salt}${dk}"
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    salt, dk = stored_hash.split("$", 1)
+    check = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
+    return hmac.compare_digest(dk, check)
+
+def create_access_token(user: dict) -> str:
+    payload = {
+        "sub": str(user["id"]),
+        "name": user["name"],
+        "register_number": user["register_number"],
+        "role": user["role"],
+        "exp": datetime.now(timezone.utc) + timedelta(hours=12),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def get_current_user(authorization: str = Header(None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split(" ", 1)[1]
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        return {
+            "id": int(payload["sub"]),
+            "name": payload["name"],
+            "register_number": payload.get("register_number", ""),
+            "role": payload["role"],
+        }
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid authentication token.")
+
+# --- Role Permissions ---
 ROLE_PERMISSIONS = {
     "student": ["ai:query", "od:apply", "portfolio:submit", "placement:practice", "placement:generate_questions", "placement:guidance", "placement:apply"],
-    "advisor": ["ai:query", "ai:upload_doc", "od:approve_stage1", "portfolio:verify"],
-    "tpo":     ["ai:query", "placement:add_question", "placement:create_drive", "placement:view_all"],
-    "hod":     ["ai:query", "od:approve_stage2", "od:override_attendance"],
+    "advisor": ["ai:query", "ai:upload_doc", "od:approve_stage1", "portfolio:verify", "students:view_all"],
+    "tpo":     ["ai:query", "placement:add_question", "placement:create_drive", "placement:view_all", "students:view_all"],
+    "hod":     ["ai:query", "od:approve_stage2", "od:override_attendance", "students:view_all"],
     "admin":   ["ai:query", "ai:upload_doc", "od:apply", "od:approve_stage1", "od:approve_stage2",
-                "od:override_attendance", "portfolio:submit", "portfolio:verify",
+                "od:override_attendance", "portfolio:submit", "portfolio:verify", "students:view_all",
                 "placement:practice", "placement:generate_questions", "placement:guidance", "placement:add_question", "placement:create_drive", "placement:apply"]
 }
 
-def require_perm(role: str, perm: str):
+STAFF_ROLES = {"advisor", "tpo", "hod", "admin"}
+
+def require_perm(user: dict, perm: str):
+    role = user.get("role", "")
     if perm not in ROLE_PERMISSIONS.get(role, []):
         raise HTTPException(status_code=403, detail=f"Access Denied: Role '{role}' lacks '{perm}'")
+
+# --- Ready-Made PSGCAS OD Templates ---
+OD_TEMPLATES = [
+    {
+        "id": "symposium",
+        "title": "Technical Symposium / Hackathon",
+        "subject": "Request for On-Duty (OD) Permission – Technical Event Participation",
+        "body": (
+            "From:\n{student_name}\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
+            "To:\nThe Head of the Department\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
+            "Through: The Class Advisor\n\n"
+            "Respected Mam,\n\n"
+            "Sub: Request for On-Duty (OD) permission – reg.\n\n"
+            "I kindly request you to grant me On-Duty (OD) permission to participate in {event_name} scheduled on {event_date}. "
+            "Participating in this technical event will enhance my practical skills and represent the Department of Computer Technology, PSGCAS.\n\n"
+            "Thanking you.\n\nYours sincerely,\n{student_name}"
+        )
+    },
+    {
+        "id": "placement",
+        "title": "Off-Campus Placement / Internship Drive",
+        "subject": "Request for On-Duty (OD) Permission – Recruitment Drive",
+        "body": (
+            "From:\n{student_name}\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
+            "To:\nThe Head of the Department\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
+            "Through: The Class Advisor & Placement Officer (TPO)\n\n"
+            "Respected Mam,\n\n"
+            "Sub: Request for On-Duty (OD) permission for Placement / Internship Drive – reg.\n\n"
+            "I have been shortlisted for the recruitment process of {event_name} on {event_date}. "
+            "Kindly grant me On-Duty (OD) permission for the said date to attend the selection rounds.\n\n"
+            "Thanking you.\n\nYours sincerely,\n{student_name}"
+        )
+    },
+    {
+        "id": "sports_cultural",
+        "title": "Inter-College Sports / Cultural Representation",
+        "subject": "Request for On-Duty (OD) Permission – Inter-Collegiate Event",
+        "body": (
+            "From:\n{student_name}\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
+            "To:\nThe Head of the Department\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
+            "Through: The Class Advisor\n\n"
+            "Respected Mam,\n\n"
+            "Sub: Request for On-Duty (OD) permission for Inter-Collegiate Representation – reg.\n\n"
+            "I am representing PSG College of Arts & Science (PSGCAS) in {event_name} held on {event_date}. "
+            "I kindly request On-Duty (OD) approval for my absence from regular classes on the event date.\n\n"
+            "Thanking you.\n\nYours sincerely,\n{student_name}"
+        )
+    }
+]
+
+# --- Pydantic Schemas ---
+class LoginRequest(BaseModel):
+    identifier: str
+    password: str
+
+class SetPasswordRequest(BaseModel):
+    user_id: int
+    new_password: str
 
 class ChatQuery(BaseModel):
     question: str
@@ -45,18 +153,15 @@ class DocCreate(BaseModel):
     title: str
     category: str
     content: str
-    uploaded_by: str
 
 class ODCreate(BaseModel):
-    student_id: int
-    student_name: str
     event_name: str
     event_date: str
     attendance_percent: float
+    template_type: str = "Technical Symposium / Hackathon"
+    letter_body: str = ""
 
 class AchievementCreate(BaseModel):
-    student_id: int
-    student_name: str
     title: str
     category: str
     skills: str
@@ -90,33 +195,104 @@ class DriveCreate(BaseModel):
 
 class DriveApply(BaseModel):
     drive_id: int
-    student_id: int
 
+# --- Health & Auth Endpoints ---
 @app.get("/health")
 def health():
     return {"status": "online"}
 
-@app.get("/api/state")
-def get_all_state():
+@app.post("/api/auth/login")
+def login(payload: LoginRequest):
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM users ORDER BY id;")
-    users = cur.fetchall()
+    cur.execute(
+        """SELECT id, name, register_number, email, role, cgpa, attendance_percent, active_backlogs, password_hash 
+           FROM users 
+           WHERE LOWER(register_number) = LOWER(%s) OR LOWER(email) = LOWER(%s);""",
+        (payload.identifier.strip(), payload.identifier.strip())
+    )
+    user = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid Register Number / Email or Password")
+
+    if user["password_hash"] is None:
+        if payload.password == "ctsphere123":
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("UPDATE users SET password_hash = %s WHERE id = %s;", (hash_password("ctsphere123"), user["id"]))
+            conn.commit()
+            cur.close()
+            conn.close()
+        else:
+            raise HTTPException(status_code=401, detail="Account not initialized. Use default password 'ctsphere123'.")
+    elif not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid Register Number / Email or Password")
+
+    token = create_access_token(user)
+    safe_user = {k: v for k, v in user.items() if k != "password_hash"}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": safe_user,
+        "permissions": ROLE_PERMISSIONS.get(user["role"], [])
+    }
+
+@app.post("/api/auth/set-password")
+def set_password(payload: SetPasswordRequest, current_user: dict = Depends(get_current_user)):
+    if current_user["role"] != "admin" and current_user["id"] != payload.user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to update this password.")
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET password_hash = %s WHERE id = %s;", (hash_password(payload.new_password), payload.user_id))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "Password updated successfully"}
+
+# --- Scoped State Endpoint (Private Student Isolation) ---
+@app.get("/api/state")
+def get_all_state(current_user: dict = Depends(get_current_user)):
+    role = current_user["role"]
+    user_id = current_user["id"]
+    is_staff = role in STAFF_ROLES
+
+    conn = get_db()
+    cur = conn.cursor()
+
     cur.execute("SELECT * FROM knowledge_docs ORDER BY id DESC;")
     docs = cur.fetchall()
-    cur.execute("SELECT * FROM od_requests ORDER BY id DESC;")
-    ods = cur.fetchall()
-    cur.execute("SELECT * FROM achievements ORDER BY id DESC;")
-    achievements = cur.fetchall()
     cur.execute("SELECT * FROM practice_questions ORDER BY id DESC;")
     questions = cur.fetchall()
     cur.execute("SELECT * FROM placement_drives ORDER BY id DESC;")
     drives = cur.fetchall()
-    cur.execute("SELECT * FROM drive_applications;")
-    applications = cur.fetchall()
+
+    if is_staff:
+        cur.execute("SELECT id, name, register_number, email, role, cgpa, attendance_percent, active_backlogs FROM users ORDER BY id;")
+        users = cur.fetchall()
+        cur.execute("SELECT * FROM od_requests ORDER BY id DESC;")
+        ods = cur.fetchall()
+        cur.execute("SELECT * FROM achievements ORDER BY id DESC;")
+        achievements = cur.fetchall()
+        cur.execute("SELECT * FROM drive_applications;")
+        applications = cur.fetchall()
+    else:
+        cur.execute("SELECT id, name, register_number, email, role, cgpa, attendance_percent, active_backlogs FROM users WHERE id = %s;", (user_id,))
+        users = cur.fetchall()
+        cur.execute("SELECT * FROM od_requests WHERE student_id = %s ORDER BY id DESC;", (user_id,))
+        ods = cur.fetchall()
+        cur.execute("SELECT * FROM achievements WHERE student_id = %s ORDER BY id DESC;", (user_id,))
+        achievements = cur.fetchall()
+        cur.execute("SELECT * FROM drive_applications WHERE student_id = %s;", (user_id,))
+        applications = cur.fetchall()
+
     cur.close()
     conn.close()
+
     return {
+        "current_user": current_user,
         "users": users,
         "docs": docs,
         "ods": ods,
@@ -124,12 +300,14 @@ def get_all_state():
         "questions": questions,
         "drives": drives,
         "applications": applications,
-        "permissions": ROLE_PERMISSIONS
+        "od_templates": OD_TEMPLATES,
+        "permissions": ROLE_PERMISSIONS.get(role, [])
     }
 
+# --- AI Helpdesk ---
 @app.post("/api/ai/ask")
-def ask_ai(payload: ChatQuery, x_role: str = Header("student")):
-    require_perm(x_role, "ai:query")
+def ask_ai(payload: ChatQuery, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "ai:query")
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT title, category, content FROM knowledge_docs;")
@@ -140,81 +318,136 @@ def ask_ai(payload: ChatQuery, x_role: str = Header("student")):
     context = "\n".join([f"[{d['category']} - {d['title']}]: {d['content']}" for d in docs])
     if GEMINI_API_KEY:
         client = genai.Client(api_key=GEMINI_API_KEY)
-        prompt = f"You are the CT Sphere Department AI Assistant. Answer strictly using the records below.\n\nRecords:\n{context}\n\nQuestion: {payload.question}"
+        prompt = f"You are the CT Sphere Department AI Assistant (PSGCAS). Answer strictly using the records below.\n\nRecords:\n{context}\n\nQuestion: {payload.question}"
         res = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
         return {"answer": res.text}
     return {"answer": f"Indexed {len(docs)} documents. Set GEMINI_API_KEY on Render for live AI responses."}
 
 @app.post("/api/ai/docs")
-def add_doc(payload: DocCreate, x_role: str = Header("advisor")):
-    require_perm(x_role, "ai:upload_doc")
+def add_doc(payload: DocCreate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "ai:upload_doc")
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO knowledge_docs (title, category, content, uploaded_by) VALUES (%s, %s, %s, %s);",
-        (payload.title, payload.category, payload.content, payload.uploaded_by)
+        (payload.title, payload.category, payload.content, current_user["name"])
     )
     conn.commit()
     cur.close()
     conn.close()
     return {"message": "Document indexed into AI Helpdesk"}
 
+# --- OD Lifecycle: Templates -> Creation -> 2-Stage Approval -> Official Issue ---
+@app.get("/api/od/templates")
+def get_od_templates(current_user: dict = Depends(get_current_user)):
+    return {"templates": OD_TEMPLATES}
+
 @app.post("/api/od")
-def create_od(payload: ODCreate, x_role: str = Header("student")):
-    require_perm(x_role, "od:apply")
-    if payload.attendance_percent < 75.0 and "od:override_attendance" not in ROLE_PERMISSIONS.get(x_role, []):
+def create_od(payload: ODCreate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "od:apply")
+    if payload.attendance_percent < 75.0 and "od:override_attendance" not in ROLE_PERMISSIONS.get(current_user["role"], []):
         raise HTTPException(status_code=400, detail="Blocked: Attendance below 75% minimum requirement.")
+
+    letter = payload.letter_body.strip()
+    if not letter:
+        matched = next((t for t in OD_TEMPLATES if t["title"] == payload.template_type), OD_TEMPLATES[0])
+        letter = matched["body"].format(
+            student_name=current_user["name"],
+            event_name=payload.event_name,
+            event_date=payload.event_date
+        )
+
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO od_requests (student_id, student_name, event_name, event_date, attendance_at_apply) VALUES (%s, %s, %s, %s, %s);",
-        (payload.student_id, payload.student_name, payload.event_name, payload.event_date, payload.attendance_percent)
+        """INSERT INTO od_requests 
+           (student_id, student_name, event_name, event_date, attendance_at_apply, template_type, letter_body) 
+           VALUES (%s, %s, %s, %s, %s, %s, %s);""",
+        (current_user["id"], current_user["name"], payload.event_name, payload.event_date, payload.attendance_percent, payload.template_type, letter)
     )
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "OD Submitted for Stage-1 Advisor Approval"}
+    return {"message": "OD Submitted using PSGCAS template for Stage-1 Advisor Approval"}
 
 @app.post("/api/od/{od_id}/stage1")
-def approve_stage1(od_id: int, x_role: str = Header("advisor")):
-    require_perm(x_role, "od:approve_stage1")
+def approve_stage1(od_id: int, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "od:approve_stage1")
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("UPDATE od_requests SET status = 'PENDING_HOD' WHERE id = %s;", (od_id,))
+    cur.execute(
+        "UPDATE od_requests SET status = 'PENDING_HOD', advisor_approved_at = NOW() WHERE id = %s;",
+        (od_id,)
+    )
     conn.commit()
     cur.close()
     conn.close()
     return {"message": "Stage-1 Approved. Forwarded to HOD."}
 
 @app.post("/api/od/{od_id}/stage2")
-def approve_stage2(od_id: int, x_role: str = Header("hod")):
-    require_perm(x_role, "od:approve_stage2")
+def approve_stage2(od_id: int, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "od:approve_stage2")
     qr_hash = f"CTS-OD-{uuid.uuid4().hex[:8].upper()}"
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("UPDATE od_requests SET status = 'APPROVED', qr_code_hash = %s WHERE id = %s;", (qr_hash, od_id))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return {"message": "Final HOD Approval Granted", "qr_hash": qr_hash}
-
-@app.post("/api/achievements")
-def add_achievement(payload: AchievementCreate, x_role: str = Header("student")):
-    require_perm(x_role, "portfolio:submit")
-    conn = get_db()
-    cur = conn.cursor()
     cur.execute(
-        "INSERT INTO achievements (student_id, student_name, title, category, skills, proof_url) VALUES (%s, %s, %s, %s, %s, %s);",
-        (payload.student_id, payload.student_name, payload.title, payload.category, payload.skills, payload.proof_url)
+        "UPDATE od_requests SET status = 'APPROVED', qr_code_hash = %s, hod_approved_at = NOW() WHERE id = %s;",
+        (qr_hash, od_id)
     )
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "Achievement & proof added to portfolio"}
+    return {"message": "Final HOD Approval Granted & Official OD Pass Issued", "qr_hash": qr_hash}
+
+@app.get("/api/od/{od_id}/issue")
+def issue_od_pass(od_id: int, current_user: dict = Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM od_requests WHERE id = %s;", (od_id,))
+    od = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    if not od:
+        raise HTTPException(status_code=404, detail="OD record not found.")
+    if current_user["role"] not in STAFF_ROLES and od["student_id"] != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Access Denied: You can only view your own OD pass.")
+    if od["status"] != "APPROVED":
+        raise HTTPException(status_code=400, detail="Official OD Pass cannot be issued until both Advisor and HOD approve.")
+
+    return {
+        "pass_number": od["qr_code_hash"],
+        "institution": "PSG College of Arts & Science (PSGCAS)",
+        "department": "Department of Computer Technology",
+        "student_name": od["student_name"],
+        "student_id": od["student_id"],
+        "template_type": od.get("template_type", "Official OD"),
+        "event_name": od["event_name"],
+        "event_date": str(od["event_date"]),
+        "letter_body": od.get("letter_body", ""),
+        "status": "OFFICIALLY ISSUED",
+        "advisor_approved_at": str(od.get("advisor_approved_at") or "Verified"),
+        "hod_approved_at": str(od.get("hod_approved_at") or "Verified"),
+    }
+
+# --- Student Portfolio (Private to Student, All Visible to Staff) ---
+@app.post("/api/achievements")
+def add_achievement(payload: AchievementCreate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "portfolio:submit")
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO achievements (student_id, student_name, title, category, skills, proof_url) VALUES (%s, %s, %s, %s, %s, %s);",
+        (current_user["id"], current_user["name"], payload.title, payload.category, payload.skills, payload.proof_url)
+    )
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "Achievement & proof added to your private portfolio"}
 
 @app.post("/api/achievements/{ach_id}/verify")
-def verify_achievement(ach_id: int, x_role: str = Header("advisor")):
-    require_perm(x_role, "portfolio:verify")
+def verify_achievement(ach_id: int, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "portfolio:verify")
     conn = get_db()
     cur = conn.cursor()
     cur.execute("UPDATE achievements SET verified = TRUE WHERE id = %s;", (ach_id,))
@@ -223,9 +456,10 @@ def verify_achievement(ach_id: int, x_role: str = Header("advisor")):
     conn.close()
     return {"message": "Portfolio Item Verified"}
 
+# --- Placement & Practice Hub ---
 @app.post("/api/questions")
-def add_question(payload: QuestionCreate, x_role: str = Header("tpo")):
-    require_perm(x_role, "placement:add_question")
+def add_question(payload: QuestionCreate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "placement:add_question")
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
@@ -238,8 +472,8 @@ def add_question(payload: QuestionCreate, x_role: str = Header("tpo")):
     return {"message": "Practice Question Added"}
 
 @app.post("/api/questions/generate")
-def generate_questions(payload: QuestionGenerate, x_role: str = Header("student")):
-    require_perm(x_role, "placement:generate_questions")
+def generate_questions(payload: QuestionGenerate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "placement:generate_questions")
     if not GEMINI_API_KEY:
         raise HTTPException(status_code=400, detail="GEMINI_API_KEY not configured on server.")
 
@@ -271,8 +505,8 @@ def generate_questions(payload: QuestionGenerate, x_role: str = Header("student"
     return {"message": f"Generated and saved {len(items)} new {payload.category} questions!"}
 
 @app.post("/api/career-guidance")
-def career_guidance(payload: CareerGuidanceInput, x_role: str = Header("student")):
-    require_perm(x_role, "placement:guidance")
+def career_guidance(payload: CareerGuidanceInput, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "placement:guidance")
     skills_lower = payload.skills.lower()
     if "python" in skills_lower or "ai" in skills_lower or "data" in skills_lower:
         role_match = "Data Scientist / AI & Backend Engineer"
@@ -295,8 +529,8 @@ def career_guidance(payload: CareerGuidanceInput, x_role: str = Header("student"
     }
 
 @app.post("/api/drives")
-def create_drive(payload: DriveCreate, x_role: str = Header("tpo")):
-    require_perm(x_role, "placement:create_drive")
+def create_drive(payload: DriveCreate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "placement:create_drive")
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
@@ -309,17 +543,23 @@ def create_drive(payload: DriveCreate, x_role: str = Header("tpo")):
     return {"message": "Placement Drive Published"}
 
 @app.post("/api/drives/apply")
-def apply_drive(payload: DriveApply, x_role: str = Header("student")):
-    require_perm(x_role, "placement:apply")
+def apply_drive(payload: DriveApply, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "placement:apply")
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM users WHERE id = %s;", (payload.student_id,))
+    cur.execute("SELECT * FROM users WHERE id = %s;", (current_user["id"],))
     student = cur.fetchone()
     cur.execute("SELECT * FROM placement_drives WHERE id = %s;", (payload.drive_id,))
     drive = cur.fetchone()
+    if not student or not drive:
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=404, detail="Student or drive not found.")
     if float(student["cgpa"]) < float(drive["min_cgpa"]) or student["active_backlogs"] > drive["max_backlogs"]:
+        cur.close()
+        conn.close()
         raise HTTPException(status_code=400, detail="Ineligible: Does not meet CGPA or backlog criteria.")
-    cur.execute("INSERT INTO drive_applications (drive_id, student_id) VALUES (%s, %s) ON CONFLICT DO NOTHING;", (payload.drive_id, payload.student_id))
+    cur.execute("INSERT INTO drive_applications (drive_id, student_id) VALUES (%s, %s) ON CONFLICT DO NOTHING;", (payload.drive_id, current_user["id"]))
     conn.commit()
     cur.close()
     conn.close()
