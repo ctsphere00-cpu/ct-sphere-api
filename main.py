@@ -1,13 +1,13 @@
 import os
 import json
-import uuid
+import base64
 import hashlib
 import hmac
 from datetime import datetime, timedelta, timezone
 import jwt
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from google import genai
@@ -26,11 +26,12 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 JWT_SECRET = os.getenv("JWT_SECRET", "ct-sphere-psgcas-2026-secure-jwt-key")
 JWT_ALGORITHM = "HS256"
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB limit
 
 def get_db():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
 
-# --- Password Hashing & JWT Helpers ---
+# --- Password Hashing, HMAC Pass Signing & JWT Helpers ---
 def hash_password(password: str) -> str:
     salt = os.urandom(16).hex()
     dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
@@ -42,6 +43,11 @@ def verify_password(password: str, stored_hash: str) -> bool:
     salt, dk = stored_hash.split("$", 1)
     check = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
     return hmac.compare_digest(dk, check)
+
+def generate_signed_od_code(od_id: int, student_id: int, event_date: str) -> str:
+    msg = f"{od_id}:{student_id}:{event_date}".encode("utf-8")
+    sig = hmac.new(JWT_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:10].upper()
+    return f"CTS-OD-{od_id}-{sig}"
 
 def create_access_token(user: dict) -> str:
     payload = {
@@ -70,15 +76,26 @@ def get_current_user(authorization: str = Header(None)) -> dict:
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid authentication token.")
 
+async def encode_upload(file: UploadFile | None) -> tuple[str, str]:
+    if not file or not file.filename:
+        return "", ""
+    raw = await file.read()
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File exceeds 5 MB limit.")
+    mime = file.content_type or "application/octet-stream"
+    b64 = base64.b64encode(raw).decode("utf-8")
+    return file.filename, f"data:{mime};base64,{b64}"
+
 # --- Role Permissions ---
 ROLE_PERMISSIONS = {
     "student": ["ai:query", "od:apply", "portfolio:submit", "placement:practice", "placement:generate_questions", "placement:guidance", "placement:apply"],
-    "advisor": ["ai:query", "ai:upload_doc", "od:approve_stage1", "portfolio:verify", "students:view_all"],
+    "advisor": ["ai:query", "ai:upload_doc", "od:approve_stage1", "portfolio:verify", "students:view_all", "attendance:update"],
     "tpo":     ["ai:query", "placement:add_question", "placement:create_drive", "placement:view_all", "students:view_all"],
-    "hod":     ["ai:query", "od:approve_stage2", "od:override_attendance", "students:view_all"],
+    "hod":     ["ai:query", "od:approve_stage2", "od:override_attendance", "students:view_all", "attendance:update"],
     "admin":   ["ai:query", "ai:upload_doc", "od:apply", "od:approve_stage1", "od:approve_stage2",
-                "od:override_attendance", "portfolio:submit", "portfolio:verify", "students:view_all",
-                "placement:practice", "placement:generate_questions", "placement:guidance", "placement:add_question", "placement:create_drive", "placement:apply"]
+                "od:override_attendance", "portfolio:submit", "portfolio:verify", "students:view_all", "attendance:update",
+                "placement:practice", "placement:generate_questions", "placement:guidance", "placement:add_question",
+                "placement:create_drive", "placement:apply", "users:manage"]
 }
 
 STAFF_ROLES = {"advisor", "tpo", "hod", "admin"}
@@ -146,26 +163,28 @@ class SetPasswordRequest(BaseModel):
     user_id: int
     new_password: str
 
+class UserCreate(BaseModel):
+    name: str
+    register_number: str
+    email: str
+    role: str = "student"
+    cgpa: float = 0.0
+    attendance_percent: float = 100.0
+    active_backlogs: int = 0
+    initial_password: str = "ctsphere123"
+
+class AttendanceUpdate(BaseModel):
+    attendance_percent: float
+
 class ChatQuery(BaseModel):
     question: str
-
-class DocCreate(BaseModel):
-    title: str
-    category: str
-    content: str
 
 class ODCreate(BaseModel):
     event_name: str
     event_date: str
-    attendance_percent: float
+    attendance_percent: float = 0.0
     template_type: str = "Technical Symposium / Hackathon"
     letter_body: str = ""
-
-class AchievementCreate(BaseModel):
-    title: str
-    category: str
-    skills: str
-    proof_url: str = ""
 
 class QuestionCreate(BaseModel):
     category: str
@@ -252,6 +271,69 @@ def set_password(payload: SetPasswordRequest, current_user: dict = Depends(get_c
     conn.close()
     return {"message": "Password updated successfully"}
 
+# --- Admin Account Management & Staff Attendance Updates ---
+@app.post("/api/users")
+def create_user(payload: UserCreate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "users:manage")
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """INSERT INTO users (name, register_number, email, role, cgpa, attendance_percent, active_backlogs, password_hash)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s);""",
+            (
+                payload.name.strip(),
+                payload.register_number.strip(),
+                payload.email.strip(),
+                payload.role,
+                payload.cgpa,
+                payload.attendance_percent,
+                payload.active_backlogs,
+                hash_password(payload.initial_password),
+            ),
+        )
+        conn.commit()
+    except psycopg2.IntegrityError:
+        conn.rollback()
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=400, detail="Register Number or Email already exists.")
+    cur.close()
+    conn.close()
+    return {"message": f"Account created for {payload.name} ({payload.register_number})"}
+
+@app.delete("/api/users/{user_id}")
+def delete_user(user_id: int, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "users:manage")
+    if user_id == current_user["id"]:
+        raise HTTPException(status_code=400, detail="You cannot delete your own active Admin account.")
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM users WHERE id = %s;", (user_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "User account removed"}
+
+@app.patch("/api/users/{user_id}/attendance")
+def update_attendance(user_id: int, payload: AttendanceUpdate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "attendance:update")
+    clamped = max(0.0, min(100.0, round(payload.attendance_percent, 2)))
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE users SET attendance_percent = %s WHERE id = %s AND role = 'student' RETURNING name, attendance_percent;",
+        (clamped, user_id),
+    )
+    updated = cur.fetchone()
+    conn.commit()
+    cur.close()
+    conn.close()
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    return {"message": f"Updated {updated['name']}'s attendance to {updated['attendance_percent']}%"}
+
 # --- Scoped State Endpoint (Private Student Isolation) ---
 @app.get("/api/state")
 def get_all_state(current_user: dict = Depends(get_current_user)):
@@ -304,7 +386,7 @@ def get_all_state(current_user: dict = Depends(get_current_user)):
         "permissions": ROLE_PERMISSIONS.get(role, [])
     }
 
-# --- AI Helpdesk ---
+# --- AI Helpdesk & Knowledge Base File Upload/Delete ---
 @app.post("/api/ai/ask")
 def ask_ai(payload: ChatQuery, current_user: dict = Depends(get_current_user)):
     require_perm(current_user, "ai:query")
@@ -323,21 +405,44 @@ def ask_ai(payload: ChatQuery, current_user: dict = Depends(get_current_user)):
         return {"answer": res.text}
     return {"answer": f"Indexed {len(docs)} documents. Set GEMINI_API_KEY on Render for live AI responses."}
 
-@app.post("/api/ai/docs")
-def add_doc(payload: DocCreate, current_user: dict = Depends(get_current_user)):
+@app.post("/api/ai/docs/upload")
+async def upload_doc(
+    title: str = Form(...),
+    category: str = Form(...),
+    content: str = Form(""),
+    file: UploadFile | None = File(None),
+    current_user: dict = Depends(get_current_user),
+):
     require_perm(current_user, "ai:upload_doc")
+    file_name, file_data = await encode_upload(file)
+    final_content = content.strip() or (f"Attached official file: {file_name}" if file_name else "")
+    if not final_content:
+        raise HTTPException(status_code=400, detail="Provide circular text or attach a file.")
+
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO knowledge_docs (title, category, content, uploaded_by) VALUES (%s, %s, %s, %s);",
-        (payload.title, payload.category, payload.content, current_user["name"])
+        """INSERT INTO knowledge_docs (title, category, content, uploaded_by, file_name, file_data)
+           VALUES (%s, %s, %s, %s, %s, %s);""",
+        (title.strip(), category.strip(), final_content, current_user["name"], file_name, file_data),
     )
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "Document indexed into AI Helpdesk"}
+    return {"message": "Document & file indexed into Knowledge Base"}
 
-# --- OD Lifecycle: Templates -> Creation -> 2-Stage Approval -> Official Issue ---
+@app.delete("/api/ai/docs/{doc_id}")
+def delete_doc(doc_id: int, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "ai:upload_doc")
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM knowledge_docs WHERE id = %s;", (doc_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "Document removed from Knowledge Base"}
+
+# --- OD Lifecycle: Templates -> 75% DB Check -> 2-Stage Approval -> Signed QR Pass & Public Verify ---
 @app.get("/api/od/templates")
 def get_od_templates(current_user: dict = Depends(get_current_user)):
     return {"templates": OD_TEMPLATES}
@@ -345,8 +450,22 @@ def get_od_templates(current_user: dict = Depends(get_current_user)):
 @app.post("/api/od")
 def create_od(payload: ODCreate, current_user: dict = Depends(get_current_user)):
     require_perm(current_user, "od:apply")
-    if payload.attendance_percent < 75.0 and "od:override_attendance" not in ROLE_PERMISSIONS.get(current_user["role"], []):
-        raise HTTPException(status_code=400, detail="Blocked: Attendance below 75% minimum requirement.")
+    if not payload.event_name.strip() or not payload.event_date.strip():
+        raise HTTPException(status_code=400, detail="Event name and event date are required.")
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT attendance_percent FROM users WHERE id = %s;", (current_user["id"],))
+    user_row = cur.fetchone()
+    actual_attendance = float(user_row["attendance_percent"]) if user_row else 0.0
+
+    if actual_attendance < 75.0 and "od:override_attendance" not in ROLE_PERMISSIONS.get(current_user["role"], []):
+        cur.close()
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Blocked: Your current attendance is {actual_attendance:.1f}%, which is below the 75.0% minimum requirement."
+        )
 
     letter = payload.letter_body.strip()
     if not letter:
@@ -357,13 +476,11 @@ def create_od(payload: ODCreate, current_user: dict = Depends(get_current_user))
             event_date=payload.event_date
         )
 
-    conn = get_db()
-    cur = conn.cursor()
     cur.execute(
         """INSERT INTO od_requests 
            (student_id, student_name, event_name, event_date, attendance_at_apply, template_type, letter_body) 
            VALUES (%s, %s, %s, %s, %s, %s, %s);""",
-        (current_user["id"], current_user["name"], payload.event_name, payload.event_date, payload.attendance_percent, payload.template_type, letter)
+        (current_user["id"], current_user["name"], payload.event_name, payload.event_date, actual_attendance, payload.template_type, letter)
     )
     conn.commit()
     cur.close()
@@ -382,14 +499,21 @@ def approve_stage1(od_id: int, current_user: dict = Depends(get_current_user)):
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "Stage-1 Approved. Forwarded to HOD."}
+    return {"message": "Stage-1 Advisor Approval Granted. Forwarded to HOD."}
 
 @app.post("/api/od/{od_id}/stage2")
 def approve_stage2(od_id: int, current_user: dict = Depends(get_current_user)):
     require_perm(current_user, "od:approve_stage2")
-    qr_hash = f"CTS-OD-{uuid.uuid4().hex[:8].upper()}"
     conn = get_db()
     cur = conn.cursor()
+    cur.execute("SELECT id, student_id, event_date FROM od_requests WHERE id = %s;", (od_id,))
+    od = cur.fetchone()
+    if not od:
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=404, detail="OD record not found.")
+
+    qr_hash = generate_signed_od_code(od["id"], od["student_id"], str(od["event_date"]))
     cur.execute(
         "UPDATE od_requests SET status = 'APPROVED', qr_code_hash = %s, hod_approved_at = NOW() WHERE id = %s;",
         (qr_hash, od_id)
@@ -397,13 +521,19 @@ def approve_stage2(od_id: int, current_user: dict = Depends(get_current_user)):
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "Final HOD Approval Granted & Official OD Pass Issued", "qr_hash": qr_hash}
+    return {"message": "Final HOD Approval Granted & Official QR Pass Issued", "qr_hash": qr_hash}
 
 @app.get("/api/od/{od_id}/issue")
 def issue_od_pass(od_id: int, current_user: dict = Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM od_requests WHERE id = %s;", (od_id,))
+    cur.execute(
+        """SELECT o.*, u.register_number 
+           FROM od_requests o 
+           LEFT JOIN users u ON o.student_id = u.id 
+           WHERE o.id = %s;""",
+        (od_id,)
+    )
     od = cur.fetchone()
     cur.close()
     conn.close()
@@ -420,6 +550,7 @@ def issue_od_pass(od_id: int, current_user: dict = Depends(get_current_user)):
         "institution": "PSG College of Arts & Science (PSGCAS)",
         "department": "Department of Computer Technology",
         "student_name": od["student_name"],
+        "register_number": od.get("register_number", ""),
         "student_id": od["student_id"],
         "template_type": od.get("template_type", "Official OD"),
         "event_name": od["event_name"],
@@ -430,20 +561,85 @@ def issue_od_pass(od_id: int, current_user: dict = Depends(get_current_user)):
         "hod_approved_at": str(od.get("hod_approved_at") or "Verified"),
     }
 
-# --- Student Portfolio (Private to Student, All Visible to Staff) ---
-@app.post("/api/achievements")
-def add_achievement(payload: AchievementCreate, current_user: dict = Depends(get_current_user)):
-    require_perm(current_user, "portfolio:submit")
+@app.get("/api/od/verify/{pass_number}")
+def verify_od_pass_public(pass_number: str):
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO achievements (student_id, student_name, title, category, skills, proof_url) VALUES (%s, %s, %s, %s, %s, %s);",
-        (current_user["id"], current_user["name"], payload.title, payload.category, payload.skills, payload.proof_url)
+        """SELECT o.id, o.student_id, o.student_name, o.event_name, o.event_date, o.status,
+                  o.qr_code_hash, o.advisor_approved_at, o.hod_approved_at, u.register_number
+           FROM od_requests o
+           LEFT JOIN users u ON o.student_id = u.id
+           WHERE UPPER(o.qr_code_hash) = UPPER(%s);""",
+        (pass_number.strip(),)
+    )
+    od = cur.fetchone()
+    cur.close()
+    conn.close()
+
+    if not od or od["status"] != "APPROVED":
+        raise HTTPException(status_code=404, detail="Invalid or unapproved OD Pass code.")
+
+    expected = generate_signed_od_code(od["id"], od["student_id"], str(od["event_date"]))
+    authentic = hmac.compare_digest(expected, od["qr_code_hash"])
+
+    return {
+        "valid": authentic,
+        "pass_number": od["qr_code_hash"],
+        "institution": "PSG College of Arts & Science (PSGCAS)",
+        "department": "Department of Computer Technology",
+        "student_name": od["student_name"],
+        "register_number": od.get("register_number", ""),
+        "event_name": od["event_name"],
+        "event_date": str(od["event_date"]),
+        "advisor_approved_at": str(od.get("advisor_approved_at") or "Verified"),
+        "hod_approved_at": str(od.get("hod_approved_at") or "Verified"),
+    }
+
+# --- Student Portfolio File Upload, Delete & Staff Verification ---
+@app.post("/api/achievements/upload")
+async def upload_achievement(
+    title: str = Form(...),
+    category: str = Form(...),
+    skills: str = Form(...),
+    proof_url: str = Form(""),
+    file: UploadFile | None = File(None),
+    current_user: dict = Depends(get_current_user),
+):
+    require_perm(current_user, "portfolio:submit")
+    file_name, file_data = await encode_upload(file)
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO achievements (student_id, student_name, title, category, skills, proof_url, file_name, file_data)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s);""",
+        (current_user["id"], current_user["name"], title.strip(), category.strip(), skills.strip(), proof_url.strip(), file_name, file_data),
     )
     conn.commit()
     cur.close()
     conn.close()
-    return {"message": "Achievement & proof added to your private portfolio"}
+    return {"message": "Achievement & certificate uploaded to your private portfolio"}
+
+@app.delete("/api/achievements/{ach_id}")
+def delete_achievement(ach_id: int, current_user: dict = Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT student_id FROM achievements WHERE id = %s;", (ach_id,))
+    row = cur.fetchone()
+    if not row:
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=404, detail="Portfolio item not found.")
+    if current_user["role"] != "admin" and row["student_id"] != current_user["id"]:
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=403, detail="Access Denied: You can only delete your own portfolio items.")
+    cur.execute("DELETE FROM achievements WHERE id = %s;", (ach_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "Portfolio item removed"}
 
 @app.post("/api/achievements/{ach_id}/verify")
 def verify_achievement(ach_id: int, current_user: dict = Depends(get_current_user)):

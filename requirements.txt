@@ -4,3 +4,4 @@ psycopg2-binary
 pydantic
 google-genai
 PyJWT
+python-multipart
