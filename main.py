@@ -86,19 +86,30 @@ async def encode_upload(file: UploadFile | None) -> tuple[str, str]:
     b64 = base64.b64encode(raw).decode("utf-8")
     return file.filename, f"data:{mime};base64,{b64}"
 
-# --- Role Permissions ---
+# --- Role Permissions (Direct Student Placement Training; No Separate Placement Officer Role) ---
 ROLE_PERMISSIONS = {
-    "student": ["ai:query", "od:apply", "portfolio:submit", "placement:practice", "placement:generate_questions", "placement:guidance", "placement:apply"],
-    "advisor": ["ai:query", "ai:upload_doc", "od:approve_stage1", "portfolio:verify", "students:view_all", "attendance:update"],
-    "tpo":     ["ai:query", "placement:add_question", "placement:create_drive", "placement:view_all", "students:view_all"],
-    "hod":     ["ai:query", "od:approve_stage2", "od:override_attendance", "students:view_all", "attendance:update"],
-    "admin":   ["ai:query", "ai:upload_doc", "od:apply", "od:approve_stage1", "od:approve_stage2",
-                "od:override_attendance", "portfolio:submit", "portfolio:verify", "students:view_all", "attendance:update",
-                "placement:practice", "placement:generate_questions", "placement:guidance", "placement:add_question",
-                "placement:create_drive", "placement:apply", "users:manage"]
+    "student": [
+        "ai:query", "od:apply", "portfolio:submit",
+        "placement:practice", "placement:generate_questions", "placement:guidance", "placement:apply"
+    ],
+    "advisor": [
+        "ai:query", "ai:upload_doc", "od:approve_stage1",
+        "portfolio:verify", "students:view_all", "academics:update"
+    ],
+    "hod": [
+        "ai:query", "ai:upload_doc", "od:approve_stage2", "od:override_attendance",
+        "portfolio:verify", "students:view_all", "academics:update",
+        "placement:add_question", "placement:create_drive"
+    ],
+    "admin": [
+        "ai:query", "ai:upload_doc", "od:apply", "od:approve_stage1", "od:approve_stage2",
+        "od:override_attendance", "portfolio:submit", "portfolio:verify", "students:view_all", "academics:update",
+        "placement:practice", "placement:generate_questions", "placement:guidance", "placement:add_question",
+        "placement:create_drive", "placement:apply", "users:manage"
+    ]
 }
 
-STAFF_ROLES = {"advisor", "tpo", "hod", "admin"}
+STAFF_ROLES = {"advisor", "hod", "admin"}
 
 def require_perm(user: dict, perm: str):
     role = user.get("role", "")
@@ -129,7 +140,7 @@ OD_TEMPLATES = [
         "body": (
             "From:\n{student_name}\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
             "To:\nThe Head of the Department\nDepartment of Computer Technology\nPSG College of Arts & Science (PSGCAS)\n\n"
-            "Through: The Class Advisor & Placement Officer (TPO)\n\n"
+            "Through: The Class Advisor\n\n"
             "Respected Mam,\n\n"
             "Sub: Request for On-Duty (OD) permission for Placement / Internship Drive – reg.\n\n"
             "I have been shortlisted for the recruitment process of {event_name} on {event_date}. "
@@ -173,8 +184,10 @@ class UserCreate(BaseModel):
     active_backlogs: int = 0
     initial_password: str = "ctsphere123"
 
-class AttendanceUpdate(BaseModel):
-    attendance_percent: float
+class AcademicMetricsUpdate(BaseModel):
+    attendance_percent: float | None = None
+    cgpa: float | None = None
+    active_backlogs: int | None = None
 
 class ChatQuery(BaseModel):
     question: str
@@ -234,7 +247,7 @@ def login(payload: LoginRequest):
     cur.close()
     conn.close()
 
-    if not user:
+    if not user or user["role"] not in ROLE_PERMISSIONS:
         raise HTTPException(status_code=401, detail="Invalid Register Number / Email or Password")
 
     if user["password_hash"] is None:
@@ -271,10 +284,12 @@ def set_password(payload: SetPasswordRequest, current_user: dict = Depends(get_c
     conn.close()
     return {"message": "Password updated successfully"}
 
-# --- Admin Account Management & Staff Attendance Updates ---
+# --- Admin Account Management & Staff Academic Metrics Updates ---
 @app.post("/api/users")
 def create_user(payload: UserCreate, current_user: dict = Depends(get_current_user)):
     require_perm(current_user, "users:manage")
+    if payload.role not in ROLE_PERMISSIONS:
+        raise HTTPException(status_code=400, detail="Invalid role specified.")
     conn = get_db()
     cur = conn.cursor()
     try:
@@ -315,24 +330,38 @@ def delete_user(user_id: int, current_user: dict = Depends(get_current_user)):
     conn.close()
     return {"message": "User account removed"}
 
-@app.patch("/api/users/{user_id}/attendance")
-def update_attendance(user_id: int, payload: AttendanceUpdate, current_user: dict = Depends(get_current_user)):
-    require_perm(current_user, "attendance:update")
-    clamped = max(0.0, min(100.0, round(payload.attendance_percent, 2)))
+@app.patch("/api/users/{user_id}/academics")
+def update_student_academics(user_id: int, payload: AcademicMetricsUpdate, current_user: dict = Depends(get_current_user)):
+    require_perm(current_user, "academics:update")
+
     conn = get_db()
     cur = conn.cursor()
+    cur.execute("SELECT name, attendance_percent, cgpa, active_backlogs FROM users WHERE id = %s AND role = 'student';", (user_id,))
+    stu = cur.fetchone()
+    if not stu:
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=404, detail="Student not found.")
+
+    new_att = max(0.0, min(100.0, round(payload.attendance_percent, 2))) if payload.attendance_percent is not None else float(stu["attendance_percent"])
+    new_cgpa = max(0.0, min(10.0, round(payload.cgpa, 2))) if payload.cgpa is not None else float(stu["cgpa"])
+    new_backlogs = max(0, payload.active_backlogs) if payload.active_backlogs is not None else int(stu["active_backlogs"])
+
     cur.execute(
-        "UPDATE users SET attendance_percent = %s WHERE id = %s AND role = 'student' RETURNING name, attendance_percent;",
-        (clamped, user_id),
+        """UPDATE users 
+           SET attendance_percent = %s, cgpa = %s, active_backlogs = %s 
+           WHERE id = %s 
+           RETURNING name, attendance_percent, cgpa, active_backlogs;""",
+        (new_att, new_cgpa, new_backlogs, user_id),
     )
     updated = cur.fetchone()
     conn.commit()
     cur.close()
     conn.close()
 
-    if not updated:
-        raise HTTPException(status_code=404, detail="Student not found.")
-    return {"message": f"Updated {updated['name']}'s attendance to {updated['attendance_percent']}%"}
+    return {
+        "message": f"Updated {updated['name']}: Att {updated['attendance_percent']}%, CGPA {updated['cgpa']}, Backlogs {updated['active_backlogs']}"
+    }
 
 # --- Scoped State Endpoint (Private Student Isolation) ---
 @app.get("/api/state")
@@ -352,7 +381,7 @@ def get_all_state(current_user: dict = Depends(get_current_user)):
     drives = cur.fetchall()
 
     if is_staff:
-        cur.execute("SELECT id, name, register_number, email, role, cgpa, attendance_percent, active_backlogs FROM users ORDER BY id;")
+        cur.execute("SELECT id, name, register_number, email, role, cgpa, attendance_percent, active_backlogs FROM users WHERE role != 'tpo' ORDER BY id;")
         users = cur.fetchall()
         cur.execute("SELECT * FROM od_requests ORDER BY id DESC;")
         ods = cur.fetchall()
@@ -631,7 +660,7 @@ def delete_achievement(ach_id: int, current_user: dict = Depends(get_current_use
         cur.close()
         conn.close()
         raise HTTPException(status_code=404, detail="Portfolio item not found.")
-    if current_user["role"] != "admin" and row["student_id"] != current_user["id"]:
+    if current_user["role"] not in {"hod", "admin"} and row["student_id"] != current_user["id"]:
         cur.close()
         conn.close()
         raise HTTPException(status_code=403, detail="Access Denied: You can only delete your own portfolio items.")
@@ -652,7 +681,7 @@ def verify_achievement(ach_id: int, current_user: dict = Depends(get_current_use
     conn.close()
     return {"message": "Portfolio Item Verified"}
 
-# --- Placement & Practice Hub ---
+# --- Direct Student Placement Practice & Career Guidance Hub ---
 @app.post("/api/questions")
 def add_question(payload: QuestionCreate, current_user: dict = Depends(get_current_user)):
     require_perm(current_user, "placement:add_question")
