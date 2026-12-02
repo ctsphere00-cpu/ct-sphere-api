@@ -471,7 +471,7 @@ def delete_doc(doc_id: int, current_user: dict = Depends(get_current_user)):
     conn.close()
     return {"message": "Document removed from Knowledge Base"}
 
-# --- OD Lifecycle: Templates -> 75% DB Check -> 2-Stage Approval -> Signed QR Pass & Public Verify ---
+# --- OD Lifecycle: Templates -> 75% DB Check -> 2-Stage Approval -> Signed QR Pass, Public Verify & Delete ---
 @app.get("/api/od/templates")
 def get_od_templates(current_user: dict = Depends(get_current_user)):
     return {"templates": OD_TEMPLATES}
@@ -624,6 +624,29 @@ def verify_od_pass_public(pass_number: str):
         "advisor_approved_at": str(od.get("advisor_approved_at") or "Verified"),
         "hod_approved_at": str(od.get("hod_approved_at") or "Verified"),
     }
+
+@app.delete("/api/od/{od_id}")
+def delete_od(od_id: int, current_user: dict = Depends(get_current_user)):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT student_id, status FROM od_requests WHERE id = %s;", (od_id,))
+    od = cur.fetchone()
+    if not od:
+        cur.close()
+        conn.close()
+        raise HTTPException(status_code=404, detail="OD record not found.")
+
+    if current_user["role"] not in {"hod", "admin"}:
+        if od["student_id"] != current_user["id"] or od["status"] == "APPROVED":
+            cur.close()
+            conn.close()
+            raise HTTPException(status_code=403, detail="Access Denied: Only HOD or Admin can delete approved or others' OD records.")
+
+    cur.execute("DELETE FROM od_requests WHERE id = %s;", (od_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"message": "OD record deleted"}
 
 # --- Student Portfolio File Upload, Delete & Staff Verification ---
 @app.post("/api/achievements/upload")
